@@ -269,3 +269,132 @@ def compare_segments(metric, group_by, platform=None, start_date=None, end_date=
     overall = 100 * rows["outcome_count"].sum() / rows["population"].sum()
     rows["vs_overall_pts"] = (rows["rate_pct"] - round(overall, 1)).round(1)
     return rows
+
+# ---------- get_feature_impact ----------
+
+IMPACT_OUTCOMES = ["return_14d", "upgraded"]
+MAX_FEATURE_WINDOW_DAYS = 14
+
+# For each outcome: what counts as success and which users are fair to include.
+IMPACT_OUTCOME_SQL = {
+    "return_14d": {
+        "outcome": """EXISTS (SELECT 1 FROM events e
+                      WHERE e.user_id = u.user_id
+                        AND e.event_name = %(active_event)s::text
+                        AND e.event_time::date - u.signup_date >= 14)""",
+        "eligible": "TRUE",
+    },
+    "upgraded": {
+        "outcome": "EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.user_id)",
+        # Leave out users who upgraded inside the window. Their upgrade came first.
+        "eligible": """NOT EXISTS (SELECT 1 FROM subscriptions s2
+                       WHERE s2.user_id = u.user_id
+                         AND s2.start_date <= u.signup_date + %(days)s::int)""",
+    },
+}
+
+
+def get_feature_impact(feature, outcome, days=7, among_event=None, platform=None,
+                       start_date=None, end_date=None):
+    """Compare users who used a feature early with users who did not.
+
+    feature: the event name that counts as using the feature, for example
+      "reminder_enabled".
+    outcome: what to compare.
+      "return_14d": share of users who opened the app 14 or more days after signup.
+      "upgraded": share of users who upgraded to Pro after the window ended. Users who
+          upgraded inside the window are left out.
+    days: how many days after signup count as "early" (1 to 14). Default 7.
+    among_event: only compare users who also did this event inside the same window.
+      Use it when one event needs another first. Reminders can only be turned on after
+      setting a goal, so use among_event="goal_created" for a fair comparison. Without
+      it, the group that did not use the feature includes users who never got started,
+      which makes the feature look much more powerful than it is.
+    platform: "iOS" or "Android" to look at one platform only.
+    start_date, end_date: "YYYY-MM-DD", only include users who signed up in this range.
+
+    Only users who signed up at least 60 days before the end of the data are included.
+    Returns two rows, "used_feature" and "did_not_use", with the number of users
+    (users), how many reached the outcome (outcome_count), the rate as a percent
+    (rate_pct) and the gap to the other group in percentage points
+    (diff_vs_other_pts). This shows association only. It does not prove the feature
+    causes the outcome, because users who choose a feature may differ in other ways.
+    """
+    if outcome not in IMPACT_OUTCOMES:
+        raise ValueError(f"outcome must be one of {IMPACT_OUTCOMES}, got {outcome!r}")
+    if (not isinstance(days, int) or isinstance(days, bool)
+            or not 1 <= days <= MAX_FEATURE_WINDOW_DAYS):
+        raise ValueError(
+            f"days must be a whole number from 1 to {MAX_FEATURE_WINDOW_DAYS}, got {days!r}"
+        )
+    if platform is not None and platform not in PLATFORMS:
+        raise ValueError(f"platform must be one of {PLATFORMS}, got {platform!r}")
+
+    known = run_query("SELECT DISTINCT event_name FROM events ORDER BY 1")["event_name"].tolist()
+    if feature not in known:
+        raise ValueError(f"feature must be one of {known}, got {feature!r}")
+    if among_event is not None and among_event not in known:
+        raise ValueError(f"among_event must be one of {known}, got {among_event!r}")
+
+    last_day = _last_data_day()
+    params = {
+        "feature": feature,
+        "days": days,
+        "among": among_event,
+        "platform": platform,
+        "start_date": start_date,
+        "end_date": end_date,
+        "active_event": CONFIG["active_event"],
+        "cutoff": (last_day - pd.Timedelta(days=RETURN_HISTORY_DAYS)).date(),
+    }
+    outcome_sql = IMPACT_OUTCOME_SQL[outcome]["outcome"]
+    eligible_sql = IMPACT_OUTCOME_SQL[outcome]["eligible"]
+
+    # The inner query labels each user. The outer query counts them by group.
+    rows = run_query(f"""
+        SELECT used_feature,
+               COUNT(*) AS users,
+               SUM(CASE WHEN did_outcome THEN 1 ELSE 0 END) AS outcome_count
+        FROM (
+            SELECT u.user_id,
+                   EXISTS (SELECT 1 FROM events f
+                           WHERE f.user_id = u.user_id
+                             AND f.event_name = %(feature)s::text
+                             AND f.event_time::date - u.signup_date <= %(days)s::int
+                          ) AS used_feature,
+                   {outcome_sql} AS did_outcome
+            FROM users u
+            WHERE u.signup_date <= %(cutoff)s::date
+              AND {eligible_sql}
+              AND (%(among)s::text IS NULL OR EXISTS (
+                       SELECT 1 FROM events a
+                       WHERE a.user_id = u.user_id
+                         AND a.event_name = %(among)s::text
+                         AND a.event_time::date - u.signup_date <= %(days)s::int))
+              AND (%(platform)s::text IS NULL OR u.platform = %(platform)s::text)
+              AND (%(start_date)s::date IS NULL OR u.signup_date >= %(start_date)s::date)
+              AND (%(end_date)s::date IS NULL OR u.signup_date <= %(end_date)s::date)
+        ) t
+        GROUP BY used_feature
+    """, params)
+
+    columns = ["group", "users", "outcome_count", "rate_pct", "diff_vs_other_pts"]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+
+    rows["users"] = rows["users"].astype(int)
+    rows["outcome_count"] = rows["outcome_count"].astype(int)
+    rows["group"] = rows["used_feature"].map({True: "used_feature", False: "did_not_use"})
+    rows["rate_pct"] = (100 * rows["outcome_count"] / rows["users"]).round(1)
+    rows = rows.sort_values("group", ascending=False).reset_index(drop=True)
+
+    rates = dict(zip(rows["group"], rows["rate_pct"]))
+    if len(rates) == 2:
+        gap = round(rates["used_feature"] - rates["did_not_use"], 1)
+        rows["diff_vs_other_pts"] = rows["group"].map(
+            {"used_feature": gap, "did_not_use": -gap}
+        )
+    else:
+        # One group is empty, so there is nothing to compare against.
+        rows["diff_vs_other_pts"] = float("nan")
+    return rows[columns]

@@ -1,8 +1,7 @@
 import pytest
 
 from src.db import run_query
-from src.tools import compare_segments, get_funnel, get_retention
-
+from src.tools import compare_segments, get_feature_impact, get_funnel, get_retention
 # ---------- get_funnel ----------
 
 def test_funnel_matches_hand_checked_sql():
@@ -152,3 +151,84 @@ def test_compare_segments_rejects_bad_inputs():
         compare_segments(
             "pro_cancel_rate", "platform", start_date="2026-06-01", end_date="2026-12-31"
         )
+        
+        # ---------- get_feature_impact ----------
+
+def test_feature_impact_population_matches_independent_sql():
+    result = get_feature_impact("reminder_enabled", "return_14d", among_event="goal_created")
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n
+        FROM users u
+        WHERE u.signup_date <= (SELECT MAX(event_time)::date FROM events) - 60
+          AND EXISTS (SELECT 1 FROM events e
+                      WHERE e.user_id = u.user_id
+                        AND e.event_name = 'goal_created'
+                        AND e.event_time::date - u.signup_date <= 7)
+        """
+    )
+    assert result["users"].sum() == int(check["n"].iloc[0])
+
+
+def test_feature_impact_finds_the_reminder_effect():
+    result = get_feature_impact("reminder_enabled", "return_14d", among_event="goal_created")
+    rows = result.set_index("group")
+    gap = rows.loc["used_feature", "diff_vs_other_pts"]
+    # The planted gap is about 8 points.
+    assert rows.loc["used_feature", "rate_pct"] > rows.loc["did_not_use", "rate_pct"]
+    assert 3 <= gap <= 14
+
+
+def test_feature_impact_without_among_event_overstates_the_effect():
+    fair = get_feature_impact("reminder_enabled", "return_14d", among_event="goal_created")
+    unfair = get_feature_impact("reminder_enabled", "return_14d")
+    fair_gap = fair.set_index("group").loc["used_feature", "diff_vs_other_pts"]
+    unfair_gap = unfair.set_index("group").loc["used_feature", "diff_vs_other_pts"]
+    assert unfair_gap > fair_gap + 15
+
+
+def test_feature_impact_upgrade_outcome():
+    result = get_feature_impact("reminder_enabled", "upgraded", among_event="goal_created")
+    rows = result.set_index("group")
+    assert rows.loc["used_feature", "diff_vs_other_pts"] > 4
+
+
+def test_feature_impact_upgrade_leaves_out_early_upgraders():
+    result = get_feature_impact("reminder_enabled", "upgraded", among_event="goal_created")
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n
+        FROM users u
+        WHERE u.signup_date <= (SELECT MAX(event_time)::date FROM events) - 60
+          AND EXISTS (SELECT 1 FROM events e
+                      WHERE e.user_id = u.user_id
+                        AND e.event_name = 'goal_created'
+                        AND e.event_time::date - u.signup_date <= 7)
+          AND NOT EXISTS (SELECT 1 FROM subscriptions s
+                          WHERE s.user_id = u.user_id
+                            AND s.start_date <= u.signup_date + 7)
+        """
+    )
+    assert result["users"].sum() == int(check["n"].iloc[0])
+
+
+def test_feature_impact_platform_filter_splits_users():
+    ios = get_feature_impact("reminder_enabled", "return_14d", platform="iOS")
+    android = get_feature_impact("reminder_enabled", "return_14d", platform="Android")
+    everyone = get_feature_impact("reminder_enabled", "return_14d")
+    assert ios["users"].sum() + android["users"].sum() == everyone["users"].sum()
+
+
+def test_feature_impact_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        get_feature_impact("teleported", "return_14d")
+    with pytest.raises(ValueError):
+        get_feature_impact("reminder_enabled", "happiness")
+    with pytest.raises(ValueError):
+        get_feature_impact("reminder_enabled", "return_14d", days=0)
+    with pytest.raises(ValueError):
+        get_feature_impact("reminder_enabled", "return_14d", days=15)
+    with pytest.raises(ValueError):
+        get_feature_impact("reminder_enabled", "return_14d", platform="Windows")
+    with pytest.raises(ValueError):
+        get_feature_impact("reminder_enabled", "return_14d", among_event="teleported")
