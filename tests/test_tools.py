@@ -1,7 +1,14 @@
+import pandas as pd
 import pytest
 
 from src.db import run_query
-from src.tools import compare_segments, get_feature_impact, get_funnel, get_retention
+from src.tools import (
+    compare_segments,
+    get_feature_impact,
+    get_funnel,
+    get_metric_trend,
+    get_retention,
+)
 # ---------- get_funnel ----------
 
 def test_funnel_matches_hand_checked_sql():
@@ -232,3 +239,91 @@ def test_feature_impact_rejects_bad_inputs():
         get_feature_impact("reminder_enabled", "return_14d", platform="Windows")
     with pytest.raises(ValueError):
         get_feature_impact("reminder_enabled", "return_14d", among_event="teleported")
+        
+        # ---------- get_metric_trend ----------
+
+def test_trend_signups_add_up_to_everyone():
+    for period in ["day", "week", "month"]:
+        assert get_metric_trend("signups", period)["value"].sum() == 5000
+
+
+def test_trend_active_users_matches_independent_sql():
+    result = get_metric_trend("active_users", "month")
+    march = result[result["period_start"] == pd.Timestamp("2026-03-01")]["value"].iloc[0]
+    check = run_query(
+        """
+        SELECT COUNT(DISTINCT user_id) AS n FROM events
+        WHERE event_name = 'app_opened'
+          AND event_time::date BETWEEN DATE '2026-03-01' AND DATE '2026-03-31'
+        """
+    )
+    assert march == int(check["n"].iloc[0])
+
+
+def test_trend_upgrades_and_cancellations_match_subscription_counts():
+    upgrades = get_metric_trend("upgrades", "month")["value"].sum()
+    cancellations = get_metric_trend("cancellations", "month")["value"].sum()
+       # One subscription in the fake data starts after the last day of data, so the
+    # trend correctly leaves it out. Count only subscriptions inside the data window.
+    total = run_query(
+        """
+        SELECT COUNT(*) AS n FROM subscriptions
+        WHERE start_date <= (SELECT MAX(event_time)::date FROM events)
+        """
+    )["n"].iloc[0]
+    cancelled = run_query(
+        "SELECT COUNT(*) AS n FROM subscriptions WHERE end_date IS NOT NULL"
+    )["n"].iloc[0]
+    assert upgrades == int(total)
+    assert cancellations == int(cancelled)
+
+
+def test_trend_platform_filter_splits_values():
+    ios = get_metric_trend("signups", "week", platform="iOS")["value"].sum()
+    android = get_metric_trend("signups", "week", platform="Android")["value"].sum()
+    assert ios + android == 5000
+
+
+def test_trend_fills_empty_periods_with_zero_and_respects_dates():
+    result = get_metric_trend(
+        "signups", "day", start_date="2026-01-01", end_date="2026-01-10"
+    )
+    assert len(result) == 10
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n FROM users
+        WHERE signup_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-10'
+        """
+    )
+    assert result["value"].sum() == int(check["n"].iloc[0])
+    # Almost nobody cancels in the first days, so this must still return 10 rows.
+    cancels = get_metric_trend(
+        "cancellations", "day", start_date="2026-01-01", end_date="2026-01-10"
+    )
+    assert len(cancels) == 10
+    assert (cancels["value"] >= 0).all()
+
+
+def test_trend_marks_partial_periods():
+    result = get_metric_trend("signups", "week")
+    complete = result["is_complete_period"]
+    assert not complete.iloc[0]   # the first week starts before the data does
+    assert not complete.iloc[-1]  # the last week is cut off by the end of the data
+    assert complete.iloc[1:-1].all()
+    assert pd.isna(result["change_pct"].iloc[0])
+    assert pd.isna(result["change_pct"].iloc[-1])
+
+
+def test_trend_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        get_metric_trend("happiness", "week")
+    with pytest.raises(ValueError):
+        get_metric_trend("signups", "year")
+    with pytest.raises(ValueError):
+        get_metric_trend("signups", "week", platform="Windows")
+    with pytest.raises(ValueError):
+        get_metric_trend("signups", "week", start_date="2026-06-01", end_date="2026-01-01")
+    with pytest.raises(ValueError):
+        get_metric_trend("signups", "week", start_date="2030-01-01")
+    with pytest.raises(ValueError):
+        get_metric_trend("signups", "week", start_date="banana")

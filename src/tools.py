@@ -398,3 +398,149 @@ def get_feature_impact(feature, outcome, days=7, among_event=None, platform=None
         # One group is empty, so there is nothing to compare against.
         rows["diff_vs_other_pts"] = float("nan")
     return rows[columns]
+
+# ---------- get_metric_trend ----------
+
+TREND_PERIODS = ["day", "week", "month"]
+
+# Where each metric comes from, which date it is grouped by and what is counted.
+# These are fixed on purpose, so nothing typed in can become part of the query text.
+TREND_METRICS = {
+    "signups": {
+        "source": "users u",
+        "date": "u.signup_date",
+        "count": "COUNT(*)",
+        "where": "TRUE",
+    },
+    "active_users": {
+        "source": "events e JOIN users u ON u.user_id = e.user_id",
+        "date": "e.event_time::date",
+        "count": "COUNT(DISTINCT e.user_id)",
+        "where": "e.event_name = %(active_event)s::text",
+    },
+    "upgrades": {
+        "source": "subscriptions s JOIN users u ON u.user_id = s.user_id",
+        "date": "s.start_date",
+        "count": "COUNT(*)",
+        "where": "TRUE",
+    },
+    "cancellations": {
+        "source": "subscriptions s JOIN users u ON u.user_id = s.user_id",
+        "date": "s.end_date",
+        "count": "COUNT(*)",
+        "where": "s.end_date IS NOT NULL",
+    },
+}
+
+
+def _first_data_day():
+    """The first day that has any event in the database."""
+    day = run_query("SELECT MIN(event_time)::date AS d FROM events")["d"].iloc[0]
+    return pd.Timestamp(day)
+
+
+def _period_start(day, period):
+    """The first day of the day, week (Monday) or month that contains this day."""
+    day = day.normalize()
+    if period == "week":
+        return day - pd.Timedelta(days=day.weekday())
+    if period == "month":
+        return day.replace(day=1)
+    return day
+
+
+def _period_end(starts, period):
+    """The last day of each period, given a list of period start days."""
+    if period == "week":
+        return starts + pd.Timedelta(days=6)
+    if period == "month":
+        return starts + pd.offsets.MonthEnd(0)
+    return starts
+
+
+def get_metric_trend(metric, period="week", platform=None, start_date=None, end_date=None):
+    """Show how one metric changes over time, one row per day, week or month.
+
+    metric: what to count.
+      "signups": new users.
+      "active_users": distinct users who opened the app at least once in the period.
+          With day, week and month this is DAU, WAU and MAU.
+      "upgrades": new Pro subscriptions.
+      "cancellations": Pro subscriptions that ended.
+    period: "day", "week" (weeks start on Monday) or "month". Default "week".
+    platform: "iOS" or "Android" to look at one platform only.
+    start_date, end_date: "YYYY-MM-DD". Limit the trend to activity on these dates.
+      Without them the trend covers all the data.
+
+    Returns one row per period with period_start, value, change_pct (change from the
+    previous period in percent) and is_complete_period. Periods with no activity show 0.
+    The first or last period is often partial, for example when the data ends mid week.
+    A partial period is marked is_complete_period = False and its change_pct is left
+    empty, so a short period is never reported as a real drop. This shows what happened
+    and when. It does not explain why.
+    """
+    if metric not in TREND_METRICS:
+        raise ValueError(f"metric must be one of {list(TREND_METRICS)}, got {metric!r}")
+    if period not in TREND_PERIODS:
+        raise ValueError(f"period must be one of {TREND_PERIODS}, got {period!r}")
+    if platform is not None and platform not in PLATFORMS:
+        raise ValueError(f"platform must be one of {PLATFORMS}, got {platform!r}")
+
+    try:
+        start = pd.Timestamp(start_date) if start_date else None
+        end = pd.Timestamp(end_date) if end_date else None
+    except ValueError:
+        raise ValueError("start_date and end_date must look like YYYY-MM-DD")
+    if start is not None and end is not None and start > end:
+        raise ValueError("start_date must not be after end_date")
+
+    # Work out which days the trend covers and which periods that makes.
+    first_day = _first_data_day()
+    last_day = _last_data_day()
+    range_start = max(first_day, start) if start is not None else first_day
+    range_end = min(last_day, end) if end is not None else last_day
+    if range_start > range_end:
+        raise ValueError(
+            f"no data in that date range. The data covers {first_day.date()} to {last_day.date()}"
+        )
+    freq = {"day": "D", "week": "7D", "month": "MS"}[period]
+    periods = pd.date_range(
+        _period_start(range_start, period), _period_start(range_end, period), freq=freq
+    )
+
+    spec = TREND_METRICS[metric]
+    params = {
+        "period": period,
+        "platform": platform,
+        "start_date": start.date() if start is not None else None,
+        "end_date": end.date() if end is not None else None,
+        "active_event": CONFIG["active_event"],
+    }
+    counts = run_query(f"""
+        SELECT date_trunc(%(period)s::text, {spec["date"]}::timestamp)::date AS period_start,
+               {spec["count"]} AS value
+        FROM {spec["source"]}
+        WHERE {spec["where"]}
+          AND (%(platform)s::text IS NULL OR u.platform = %(platform)s::text)
+          AND (%(start_date)s::date IS NULL OR {spec["date"]} >= %(start_date)s::date)
+          AND (%(end_date)s::date IS NULL OR {spec["date"]} <= %(end_date)s::date)
+        GROUP BY 1
+        ORDER BY 1
+    """, params)
+
+    # Periods with no activity are missing from the query result, so fill them with 0.
+    found = {r.period_start: int(r.value) for r in counts.itertuples()}
+    values = [found.get(p.date(), 0) for p in periods]
+
+    result = pd.DataFrame({"period_start": periods, "value": values})
+    ends = _period_end(periods, period)
+    result["is_complete_period"] = (periods >= range_start) & (ends <= range_end)
+
+    # Only compare two periods that are both complete.
+    previous = result["value"].shift(1)
+    both_complete = result["is_complete_period"] & result["is_complete_period"].shift(
+        1, fill_value=False
+    )
+    change = (100 * (result["value"] / previous - 1)).round(1)
+    result["change_pct"] = change.where(both_complete & (previous > 0))
+    return result[["period_start", "value", "change_pct", "is_complete_period"]]
