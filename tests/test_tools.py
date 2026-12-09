@@ -1,8 +1,7 @@
 import pytest
 
 from src.db import run_query
-from src.tools import get_funnel, get_retention
-
+from src.tools import compare_segments, get_funnel, get_retention
 
 # ---------- get_funnel ----------
 
@@ -90,3 +89,66 @@ def test_retention_rejects_bad_inputs():
         get_retention(weeks=0)
     with pytest.raises(ValueError):
         get_retention(platform="Windows")
+        
+        # ---------- compare_segments ----------
+
+def test_goal_rate_totals_match_the_funnel():
+    result = compare_segments("goal_rate", "platform")
+    assert result["population"].sum() == 5000
+    assert result["outcome_count"].sum() == 2405
+
+
+def test_upgrade_rate_matches_independent_sql():
+    result = compare_segments("upgrade_rate", "country")
+    check = run_query("SELECT COUNT(DISTINCT user_id) AS n FROM subscriptions")
+    assert result["outcome_count"].sum() == int(check["n"].iloc[0])
+
+
+def test_pro_cancel_rate_finds_the_android_issue():
+    result = compare_segments(
+        "pro_cancel_rate", "platform", start_date="2026-04-15", end_date="2026-05-15"
+    )
+    rows = result.set_index("segment")
+    # These match the hand checked SQL from Step 11.
+    assert rows.loc["Android", "population"] == 85
+    assert rows.loc["iOS", "population"] == 89
+    assert 47.5 <= rows.loc["Android", "rate_pct"] <= 48.5
+    assert 18.5 <= rows.loc["iOS", "rate_pct"] <= 19.5
+
+
+def test_signup_month_groups_add_up_to_everyone():
+    result = compare_segments("goal_rate", "signup_month")
+    assert result["population"].sum() == 5000
+
+
+def test_return_rate_only_counts_users_with_enough_history():
+    result = compare_segments("return_rate", "platform")
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n FROM users
+        WHERE signup_date <= (SELECT MAX(event_time)::date FROM events) - 60
+        """
+    )
+    assert result["population"].sum() == int(check["n"].iloc[0])
+    assert result["population"].sum() < 5000
+
+
+def test_compare_segments_platform_filter():
+    android_users = get_funnel(platform="Android")["users"].iloc[0]
+    result = compare_segments("goal_rate", "country", platform="Android")
+    assert result["population"].sum() == android_users
+
+
+def test_compare_segments_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        compare_segments("magic_score", "platform")
+    with pytest.raises(ValueError):
+        compare_segments("goal_rate", "favorite_color")
+    with pytest.raises(ValueError):
+        compare_segments("goal_rate", "platform", platform="Windows")
+    with pytest.raises(ValueError):
+        compare_segments("pro_cancel_rate", "platform")
+    with pytest.raises(ValueError):
+        compare_segments(
+            "pro_cancel_rate", "platform", start_date="2026-06-01", end_date="2026-12-31"
+        )

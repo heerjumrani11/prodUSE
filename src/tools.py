@@ -138,3 +138,134 @@ def get_retention(period="week", weeks=8, platform=None, start_date=None, end_da
     )
     result["retention_pct"] = (100 * result["retained"] / result["cohort_size"]).round(1)
     return result
+
+# ---------- compare_segments ----------
+
+# The group_by value must be one of these keys. We choose the fixed SQL ourselves,
+# so nothing typed in can ever become part of the query text.
+GROUP_COLUMNS = {
+    "platform": "u.platform",
+    "country": "u.country",
+    "acquisition_channel": "u.acquisition_channel",
+    "signup_month": "to_char(date_trunc('month', u.signup_date::timestamp), 'YYYY-MM')",
+}
+
+# Metrics measured per user. "outcome" is true when the user did the thing.
+# "eligible" decides which users are fair to include.
+USER_METRICS = {
+    "goal_rate": {
+        "outcome": """EXISTS (SELECT 1 FROM events e
+                      WHERE e.user_id = u.user_id AND e.event_name = %(goal_event)s::text)""",
+        "eligible": "TRUE",
+    },
+    "upgrade_rate": {
+        "outcome": "EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.user_id)",
+        "eligible": "TRUE",
+    },
+    "return_rate": {
+        "outcome": """EXISTS (SELECT 1 FROM events e
+                      WHERE e.user_id = u.user_id
+                        AND e.event_name = %(active_event)s::text
+                        AND e.event_time::date - u.signup_date >= 14)""",
+        "eligible": "u.signup_date <= %(return_cutoff)s::date",
+    },
+}
+ALL_METRICS = list(USER_METRICS) + ["pro_cancel_rate"]
+RETURN_HISTORY_DAYS = 60
+
+
+def _last_data_day():
+    """The last day that has any event in the database."""
+    day = run_query("SELECT MAX(event_time)::date AS d FROM events")["d"].iloc[0]
+    return pd.Timestamp(day)
+
+
+def compare_segments(metric, group_by, platform=None, start_date=None, end_date=None):
+    """Compare one metric across groups of users, such as iOS against Android.
+
+    metric: what to measure.
+      "goal_rate": share of users who set a goal.
+      "upgrade_rate": share of users who upgraded to Pro.
+      "return_rate": share of users who opened the app 14 or more days after signup.
+          Only users who signed up at least 60 days before the end of the data are
+          counted, so recent signups do not look like they all quit.
+      "pro_cancel_rate": share of Pro subscribers who cancelled during a date window.
+          Needs both start_date and end_date. It counts people subscribed on
+          start_date and checks who cancelled by end_date.
+    group_by: how to split users: "platform", "country", "acquisition_channel" or
+      "signup_month".
+    platform: "iOS" or "Android" to look at one platform only.
+    start_date, end_date: "YYYY-MM-DD". For goal_rate, upgrade_rate and return_rate they
+      limit which users are included by signup date. For pro_cancel_rate they are the
+      window being watched, and end_date cannot be after the last day of data.
+
+    Returns one row per group with the number of users or subscriptions measured
+    (population), how many did the thing (outcome_count), the rate as a percent
+    (rate_pct) and how far the group is from the overall rate in percentage points
+    (vs_overall_pts). This shows association only. It does not prove cause.
+    """
+    if metric not in ALL_METRICS:
+        raise ValueError(f"metric must be one of {ALL_METRICS}, got {metric!r}")
+    if group_by not in GROUP_COLUMNS:
+        raise ValueError(f"group_by must be one of {list(GROUP_COLUMNS)}, got {group_by!r}")
+    if platform is not None and platform not in PLATFORMS:
+        raise ValueError(f"platform must be one of {PLATFORMS}, got {platform!r}")
+
+    last_day = _last_data_day()
+    group_sql = GROUP_COLUMNS[group_by]
+    params = {
+        "platform": platform,
+        "start_date": start_date,
+        "end_date": end_date,
+        "goal_event": CONFIG["goal_event"],
+        "active_event": CONFIG["active_event"],
+        "return_cutoff": (last_day - pd.Timedelta(days=RETURN_HISTORY_DAYS)).date(),
+    }
+
+    if metric == "pro_cancel_rate":
+        if start_date is None or end_date is None:
+            raise ValueError("pro_cancel_rate needs both start_date and end_date")
+        if pd.Timestamp(start_date) >= pd.Timestamp(end_date):
+            raise ValueError("start_date must be before end_date")
+        if pd.Timestamp(end_date) > last_day:
+            raise ValueError(f"end_date is after the last day of data ({last_day.date()})")
+        rows = run_query(f"""
+            SELECT {group_sql} AS segment,
+                   COUNT(*) AS population,
+                   SUM(CASE WHEN s.end_date IS NOT NULL
+                             AND s.end_date <= %(end_date)s::date
+                            THEN 1 ELSE 0 END) AS outcome_count
+            FROM subscriptions s
+            JOIN users u ON u.user_id = s.user_id
+            WHERE s.start_date < %(start_date)s::date
+              AND (s.end_date IS NULL OR s.end_date >= %(start_date)s::date)
+              AND (%(platform)s::text IS NULL OR u.platform = %(platform)s::text)
+            GROUP BY 1
+            ORDER BY 1
+        """, params)
+    else:
+        outcome_sql = USER_METRICS[metric]["outcome"]
+        eligible_sql = USER_METRICS[metric]["eligible"]
+        rows = run_query(f"""
+            SELECT {group_sql} AS segment,
+                   COUNT(*) AS population,
+                   SUM(CASE WHEN {outcome_sql} THEN 1 ELSE 0 END) AS outcome_count
+            FROM users u
+            WHERE {eligible_sql}
+              AND (%(platform)s::text IS NULL OR u.platform = %(platform)s::text)
+              AND (%(start_date)s::date IS NULL OR u.signup_date >= %(start_date)s::date)
+              AND (%(end_date)s::date IS NULL OR u.signup_date <= %(end_date)s::date)
+            GROUP BY 1
+            ORDER BY 1
+        """, params)
+
+    columns = ["segment", "population", "outcome_count", "rate_pct", "vs_overall_pts"]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+
+    rows["population"] = rows["population"].astype(int)
+    rows["outcome_count"] = rows["outcome_count"].astype(int)
+    rows["rate_pct"] = (100 * rows["outcome_count"] / rows["population"]).round(1)
+    overall = 100 * rows["outcome_count"].sum() / rows["population"].sum()
+    rows["vs_overall_pts"] = (rows["rate_pct"] - round(overall, 1)).round(1)
+    return rows

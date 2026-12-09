@@ -1,5 +1,6 @@
 {
   "app_name": "Streakly",
   "funnel_steps": ["signed_up", "category_chosen", "goal_created", "checkin_completed"],
-  "active_event": "app_opened"
+  "active_event": "app_opened",
+  "goal_event": "goal_created"
 }
