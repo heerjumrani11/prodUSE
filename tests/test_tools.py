@@ -1,3 +1,7 @@
+from pathlib import Path
+
+from src.tools import classify_feedback, get_feedback_themes
+
 import pandas as pd
 import pytest
 
@@ -327,3 +331,88 @@ def test_trend_rejects_bad_inputs():
         get_metric_trend("signups", "week", start_date="2030-01-01")
     with pytest.raises(ValueError):
         get_metric_trend("signups", "week", start_date="banana")
+        
+        # ---------- get_feedback_themes ----------
+
+ANSWER_KEY = Path(__file__).resolve().parent.parent / "answer_key" / "feedback_themes.csv"
+
+
+def test_theme_rules_agree_with_the_answer_key():
+    # Only tests may read the answer key. The tools must never use it.
+    key = pd.read_csv(ANSWER_KEY)
+    feedback = run_query("SELECT feedback_id, text FROM feedback")
+    merged = feedback.merge(key, on="feedback_id")
+    assert len(merged) == len(feedback) == 591
+    merged["guess"] = merged["text"].map(classify_feedback)
+    accuracy = (merged["guess"] == merged["theme"]).mean()
+    assert accuracy >= 0.95
+
+
+def test_themes_before_cancelling_finds_the_pricing_issue():
+    near = get_feedback_themes(before_cancel_days=14).set_index("theme")
+    everything = get_feedback_themes().set_index("theme")
+    # Hand checked in Step 11: 177 messages in the 14 days before cancelling.
+    assert near["messages"].sum() == 177
+    assert everything["messages"].sum() == 591
+    assert 58 <= near.loc["pricing", "share_pct"] <= 62
+    assert 18 <= everything.loc["pricing", "share_pct"] <= 24
+    assert near.loc["pricing", "share_pct"] > 2 * everything.loc["pricing", "share_pct"]
+
+
+def test_themes_message_counts_match_independent_sql():
+    result = get_feedback_themes(platform="Android")
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n
+        FROM feedback f JOIN users u ON u.user_id = f.user_id
+        WHERE u.platform = 'Android'
+        """
+    )
+    assert result["messages"].sum() == int(check["n"].iloc[0])
+
+
+def test_themes_churned_only_matches_independent_sql():
+    result = get_feedback_themes(churned_only=True)
+    check = run_query(
+        """
+        SELECT COUNT(*) AS n FROM feedback f
+        WHERE f.user_id IN (SELECT user_id FROM subscriptions WHERE end_date IS NOT NULL)
+        """
+    )
+    assert result["messages"].sum() == int(check["n"].iloc[0])
+    assert result["messages"].sum() < 591
+
+
+def test_themes_android_crash_complaints_after_the_update():
+    android = get_feedback_themes(platform="Android", start_date="2026-04-15")
+    ios = get_feedback_themes(platform="iOS", start_date="2026-04-15")
+    android_share = android.set_index("theme")["share_pct"].get("app_crashes", 0)
+    ios_share = ios.set_index("theme")["share_pct"].get("app_crashes", 0)
+    assert android_share > ios_share + 10
+
+
+def test_themes_empty_range_returns_empty_table():
+    result = get_feedback_themes(start_date="2030-01-01")
+    assert result.empty
+    assert list(result.columns) == [
+        "theme", "messages", "share_pct", "avg_rating", "example_comment"
+    ]
+
+
+def test_themes_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        get_feedback_themes(churned_only="yes")
+    with pytest.raises(ValueError):
+        get_feedback_themes(before_cancel_days=0)
+    with pytest.raises(ValueError):
+        get_feedback_themes(before_cancel_days=61)
+    with pytest.raises(ValueError):
+        get_feedback_themes(before_cancel_days=7.5)
+    with pytest.raises(ValueError):
+        get_feedback_themes(before_cancel_days=True)
+    with pytest.raises(ValueError):
+        get_feedback_themes(platform="Windows")
+    with pytest.raises(ValueError):
+        get_feedback_themes(start_date="2026-06-01", end_date="2026-01-01")
+    with pytest.raises(ValueError):
+        get_feedback_themes(start_date="banana")

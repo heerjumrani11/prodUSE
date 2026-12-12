@@ -544,3 +544,122 @@ def get_metric_trend(metric, period="week", platform=None, start_date=None, end_
     change = (100 * (result["value"] / previous - 1)).round(1)
     result["change_pct"] = change.where(both_complete & (previous > 0))
     return result[["period_start", "value", "change_pct", "is_complete_period"]]
+
+# ---------- get_feedback_themes ----------
+
+# Each theme and the words that signal it. Rules are checked from top to bottom and
+# the first theme with a matching word wins. A message with no match is "other".
+THEME_RULES = [
+    ("pricing", ["expensive", "pric", "cost", "paying", "afford"]),
+    ("app_crashes", ["crash", "freez", "froze", "broke", "bug"]),
+    ("onboarding_confusing", ["confus", "overwhelm", "too many steps", "understand", "gave up"]),
+    ("love_reminders", ["reminder"]),
+    (
+        "feature_request",
+        ["please add", "would love", "can you add", "needs a way", "widget", "dark mode"],
+    ),
+    ("general_positive", ["nice", "great", "easy", "simple", "clean design"]),
+]
+FEEDBACK_THEMES = [name for name, _ in THEME_RULES] + ["other"]
+MAX_BEFORE_CANCEL_DAYS = 60
+
+
+def classify_feedback(text):
+    """Return the theme of one feedback message using the keyword rules."""
+    lowered = text.lower()
+    for theme, keywords in THEME_RULES:
+        if any(word in lowered for word in keywords):
+            return theme
+    return "other"
+
+
+def get_feedback_themes(churned_only=False, before_cancel_days=None, platform=None,
+                        start_date=None, end_date=None):
+    """Group user feedback into themes and count how often each theme appears.
+
+    churned_only: True to include only feedback from users who later cancelled Pro.
+    before_cancel_days: a whole number from 1 to 60. Include only feedback written
+      in that many days before the user's Pro subscription ended. This shows what
+      people say right before they leave. It automatically includes only users who
+      cancelled.
+    platform: "iOS" or "Android" to look at one platform only.
+    start_date, end_date: "YYYY-MM-DD". Include only feedback written in this range.
+
+    Each message is sorted into one theme by keyword rules. The themes are pricing,
+    app_crashes, onboarding_confusing, love_reminders, feature_request,
+    general_positive and other. The rules are simple and can miss unusual wording,
+    so treat the counts as a good guide and not as exact numbers.
+
+    Returns one row per theme, biggest first, with the number of messages (messages),
+    the share of the included messages as a percent (share_pct), the average star
+    rating (avg_rating) and the most common wording (example_comment). Shares are
+    out of messages and not out of users, and only some users write feedback. To see
+    what stands out, compare a filtered call with an unfiltered one. The unfiltered
+    call includes the same messages, so the real gap is a little bigger than it looks.
+    This shows what people say and not why they act.
+    """
+    if not isinstance(churned_only, bool):
+        raise ValueError(f"churned_only must be True or False, got {churned_only!r}")
+    if before_cancel_days is not None and (
+        not isinstance(before_cancel_days, int)
+        or isinstance(before_cancel_days, bool)
+        or not 1 <= before_cancel_days <= MAX_BEFORE_CANCEL_DAYS
+    ):
+        raise ValueError(
+            f"before_cancel_days must be a whole number from 1 to "
+            f"{MAX_BEFORE_CANCEL_DAYS}, got {before_cancel_days!r}"
+        )
+    if platform is not None and platform not in PLATFORMS:
+        raise ValueError(f"platform must be one of {PLATFORMS}, got {platform!r}")
+
+    try:
+        start = pd.Timestamp(start_date) if start_date else None
+        end = pd.Timestamp(end_date) if end_date else None
+    except ValueError:
+        raise ValueError("start_date and end_date must look like YYYY-MM-DD")
+    if start is not None and end is not None and start > end:
+        raise ValueError("start_date must not be after end_date")
+
+    params = {
+        "platform": platform,
+        "start_date": start.date() if start is not None else None,
+        "end_date": end.date() if end is not None else None,
+        "churned_only": churned_only,
+        "before_days": before_cancel_days,
+    }
+    rows = run_query("""
+        SELECT f.feedback_id, f.rating, f.text
+        FROM feedback f
+        JOIN users u ON u.user_id = f.user_id
+        LEFT JOIN subscriptions s ON s.user_id = f.user_id
+        WHERE (%(platform)s::text IS NULL OR u.platform = %(platform)s::text)
+          AND (%(start_date)s::date IS NULL OR f.created_at::date >= %(start_date)s::date)
+          AND (%(end_date)s::date IS NULL OR f.created_at::date <= %(end_date)s::date)
+          AND (%(churned_only)s::boolean = FALSE OR s.end_date IS NOT NULL)
+          AND (%(before_days)s::int IS NULL
+               OR (s.end_date IS NOT NULL
+                   AND s.end_date - f.created_at::date BETWEEN 0 AND %(before_days)s::int))
+        ORDER BY f.feedback_id
+    """, params)
+
+    columns = ["theme", "messages", "share_pct", "avg_rating", "example_comment"]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+
+    # Sort every message into a theme, then count the messages in each theme.
+    rows["theme"] = rows["text"].map(classify_feedback)
+    summary = (
+        rows.groupby("theme")
+        .agg(
+            messages=("feedback_id", "count"),
+            avg_rating=("rating", "mean"),
+            example_comment=("text", lambda s: s.mode().iloc[0]),
+        )
+        .reset_index()
+    )
+    summary["share_pct"] = (100 * summary["messages"] / summary["messages"].sum()).round(1)
+    summary["avg_rating"] = summary["avg_rating"].round(1)
+    summary = summary.sort_values(
+        ["messages", "theme"], ascending=[False, True]
+    ).reset_index(drop=True)
+    return summary[columns]
